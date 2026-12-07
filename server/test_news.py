@@ -313,28 +313,43 @@ def test_mistral_articles():
 
 
 def test_fetch_page():
-    para = "De gemeente Zwolle bouwt een nieuwe brug over de IJssel, de ‘Zwolse brug’, die in 2028 klaar moet zijn. " * 3
-    page = ('<html><head><meta charset="utf-8"><title>Brug</title></head><body><nav>Home | Nieuws | Sport</nav>'
-            f"<article><h1>Nieuwe brug</h1><p>{para}</p><p>{para}</p><p>{para}</p></article>"
+    sentence = "De gemeente Zwolle bouwt een nieuwe brug over de IJssel, de ‘Zwolse brug’, die in 2028 klaar moet zijn. "
+    # Distinct per paragraph: trafilatura deduplicates identical blocks, so repeats would collapse under the floor.
+    body = "".join(f"<p>Alinea {i}. {sentence * 3}</p>" for i in range(8))  # ~2.6k chars of real article
+    page = ('<html><head><meta charset="utf-8"><meta property="og:image" content="/lead.jpg">'
+            '<title>Brug</title></head><body><nav>Home | Nieuws | Sport</nav>'
+            f'<article><h1>Nieuwe brug</h1>{body}<figure><img src="https://krant.nl/foto.jpg" alt="brug"></figure></article>'
             '<div id="comments" class="comments"><h3>Reacties</h3><p>Jan: Die brug komt er nooit, wedden?</p></div>'
             "<footer>© 2026 De Krant</footer></body></html>")
-    as_data = lambda html: "data:text/html," + urllib.parse.quote(html)
-    text = news.fetch_page(as_data(page))
-    assert "de ‘Zwolse brug’" in text and "Sport" not in text and "De Krant" not in text, text
-    assert "wedden" not in text, "reader comments aren't the article"
+    stub = '<html><body><article><h1>Nieuwe brug</h1><p>%s</p></article></body></html>' % sentence  # one line only
     paid = page.replace("<title>", '<script type="application/ld+json">{"isAccessibleForFree": false}</script><title>')
-    assert news.fetch_page(as_data(paid)) == "", "a page the publisher marks as paid"
-    zipped = "data:application/octet-stream;base64," + base64.b64encode(gzip.compress(page.encode())).decode()
-    assert "de ‘Zwolse brug’" in news.fetch_page(zipped), "a page sent gzipped unasked"
-    zipped = "data:application/octet-stream;base64," + base64.b64encode(gzip.compress(paid.encode())).decode()
-    assert news.fetch_page(zipped) == "", "a paid page sent gzipped"
-    wall, news.CONSENT_WALL = news.CONSENT_WALL, ""  # data: links have no host, like the wall is for this test
-    consent = f"<script>const callbackUrl = new URL(decodeURIComponent('{urllib.parse.quote(as_data(page), safe='')}'))</script>"
-    assert "de ‘Zwolse brug’" in news.fetch_page(as_data(consent)), "past the cookie wall by its own link"
-    news.CONSENT_WALL = wall
-    most, news.PAGE_MAX = news.PAGE_MAX, 50
-    assert len(news.fetch_page(as_data(page))) == 50
-    news.PAGE_MAX = most
+    # fetch_page's network is stubbed here; the real SSRF-hardened get_guarded is exercised in test_fetch_hardening.
+    served = {}
+    guarded, news.get_guarded = news.get_guarded, lambda url, allow_private=False: (url, served[url])
+    try:
+        served["https://krant.nl/a"] = page.encode()
+        got = news.fetch_page("https://krant.nl/a")
+        assert got is not None, "a real article is kept"
+        assert "de ‘Zwolse brug’" in got.text and "Sport" not in got.text and "De Krant" not in got.text, got.text
+        assert "wedden" not in got.text, "reader comments aren't the article"
+        assert got.lead_image == "https://krant.nl/lead.jpg", ("og:image, made absolute", got.lead_image)
+        assert any(b["t"] == "img" and b["x"] == "https://krant.nl/foto.jpg" for b in got.blocks), "inline image kept"
+        served["https://krant.nl/stub"] = stub.encode()
+        assert news.fetch_page("https://krant.nl/stub") is None, "a stub under the floor is not the article"
+        assert news.fetch_page("https://krant.nl/a", got.text) is None, "body no longer than ~2x the teaser is rejected"
+        served["https://krant.nl/paid"] = paid.encode()
+        assert news.fetch_page("https://krant.nl/paid") is not None, "a paid-marked page with a real body is kept now"
+        wall = f"https://{news.CONSENT_WALL}/consent"
+        target = "https://krant.nl/real"
+        served[wall] = ("<script>const callbackUrl = new URL(decodeURIComponent('"
+                        + urllib.parse.quote(target, safe="") + "'))</script>").encode()
+        served[target] = page.encode()
+        assert news.fetch_page(wall) is not None, "past the cookie wall by its own link"
+        cap, news.READER_MAX = news.READER_MAX, 800
+        assert len(news.fetch_page("https://krant.nl/a").text) <= 800, "stored text is capped at the reader cap"
+        news.READER_MAX = cap
+    finally:
+        news.get_guarded = guarded
 
     urlopen = news.urllib.request.urlopen
     google = {"https://news.google.com/articles/CBMiabc": b'<c-wiz><div data-n-a-sg="SIG" data-n-a-ts="1790000000"></div>',
@@ -343,9 +358,277 @@ def test_fetch_page():
     news.urllib.request.urlopen = lambda request, **_: io.BytesIO(google[request.full_url])
     assert news.google_news_target("https://news.google.com/rss/articles/CBMiabc?oc=5") == "https://www.oost.nl/nieuws/1"
     news.urllib.request.urlopen = urlopen
-    target, news.google_news_target = news.google_news_target, lambda url: as_data(page)
-    assert "de ‘Zwolse brug’" in news.fetch_page("https://news.google.com/rss/articles/CBMiabc"), "read where Google leads"
-    news.google_news_target = target
+    served2 = {"https://www.oost.nl/nieuws/1": page.encode()}
+    target, news.google_news_target = news.google_news_target, lambda url: "https://www.oost.nl/nieuws/1"
+    guarded, news.get_guarded = news.get_guarded, lambda url, allow_private=False: (url, served2[url])
+    try:
+        assert news.fetch_page("https://news.google.com/rss/articles/CBMiabc") is not None, "read where Google leads"
+    finally:
+        news.google_news_target, news.get_guarded = target, guarded
+
+
+def test_fetch_hardening():
+    # check_public classifies resolved addresses (R2): loopback/private/link-local/CGNAT/mapped/unspecified refused.
+    addr = {"h": "93.184.216.34"}
+    gai, news.socket.getaddrinfo = news.socket.getaddrinfo, lambda host, *a, **k: [(0, 0, 0, "", (addr[host], 0))]
+    try:
+        for ip in ["127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.1.1", "100.64.0.1", "::1",
+                   "::ffff:127.0.0.1", "0.0.0.0", "224.0.0.1", "fec0::1", "192.88.99.1", "127.0.0.1%lo"]:
+            addr["h"] = ip
+            assert not news.check_public("h"), f"{ip} must be refused"
+        addr["h"] = "93.184.216.34"
+        assert news.check_public("h"), "a public address is allowed"
+    finally:
+        news.socket.getaddrinfo = gai
+    # R1: non-http(s) schemes are refused, no fetch attempted.
+    for bad in ["file:///etc/passwd", "data:text/html,hi", "ftp://x/y", "gopher://x/1", "HTTPS\t://x/"]:
+        try:
+            news.get_guarded(bad)
+            assert False, f"{bad} should be refused"
+        except urllib.error.URLError:
+            pass
+    # R5/R2: a private host is refused unless allow_private is explicitly passed.
+    try:
+        news.get_guarded("http://127.0.0.1:1/x")
+        assert False, "a private host without allow_private must be refused"
+    except urllib.error.URLError:
+        pass
+    # R3: a redirect to a private host is refused mid-chain.
+    try:
+        news.GuardedRedirect(False).redirect_request(
+            urllib.request.Request("https://pub.example/x"), io.BytesIO(b""), 302, "Found", {}, "http://127.0.0.1/evil")
+        assert False, "a redirect to a private host must raise"
+    except urllib.error.URLError:
+        pass
+    # Local server with allow_private (the test seam): the ~5MB cap bounds the body (R4); unasked gzip is unpacked.
+    import http.server
+    body = b"x" * (news.MAX_BYTES + 100_000)
+    gz = gzip.compress(b"hello gzip")
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            payload = gz if self.path == "/gz" else body
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+    try:
+        _, data = news.get_guarded(f"http://127.0.0.1:{port}/big", allow_private=True)
+        assert len(data) <= news.MAX_BYTES, f"over-cap body returned: {len(data)}"
+        _, unzipped = news.get_guarded(f"http://127.0.0.1:{port}/gz", allow_private=True)
+        assert unzipped == b"hello gzip", "gzip unpacked"
+    finally:
+        srv.shutdown()
+
+
+def test_images():
+    import hashlib
+    import http.server
+    import shutil
+    db = news.connect()
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 200
+    served = {"https://krant.nl/ok.png": png,
+              "https://krant.nl/evil.svg": b"<svg onload=alert(1)>" + b" " * 200,
+              "https://krant.nl/evil.html": b"<!doctype html><script>bad()</script>" + b" " * 200,
+              "https://krant.nl/big": b"\x89PNG\r\n\x1a\n" + b"\x00" * news.MAX_BYTES}
+    guarded, news.get_guarded = news.get_guarded, lambda url, allow_private=False: (url, served[url])
+    tmp, news.IMAGES_DIR = news.IMAGES_DIR, Path(tempfile.mkdtemp())
+    try:
+        h = news.cache_image(db, "https://krant.nl/ok.png")
+        assert h == hashlib.sha256(png).hexdigest(), "named by the sha256 of its exact bytes (R11)"
+        assert (news.IMAGES_DIR / h).read_bytes() == png, "the stored file is those exact bytes"
+        assert db.execute("SELECT kind, bytes FROM images WHERE hash=?", (h,)).fetchone() == ("png", len(png))
+        assert news.cache_image(db, "https://krant.nl/evil.svg") is None, "SVG is not a stored image (R9)"
+        assert news.cache_image(db, "https://krant.nl/evil.html") is None, "HTML served as an image is refused (R9)"
+        assert news.cache_image(db, "https://krant.nl/big") is None, "a body at/over the cap is not stored (R10)"
+        assert list(news.IMAGES_DIR.iterdir()) == [news.IMAGES_DIR / h], "only the one valid image reached the disk"
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), news.Page)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{port}/api/image"
+        try:
+            r = urllib.request.urlopen(f"{base}?h={h}")
+            got = r.read()
+            assert hashlib.sha256(got).hexdigest() == h, "served bytes hash to the hash in the URL (R11)"
+            assert r.headers["X-Content-Type-Options"] == "nosniff", "nosniff present (R8)"
+            assert r.headers["Content-Type"] == "application/octet-stream", "a fixed type, not derived (R8)"
+            # R6/R7: anything but an exact 64-char lowercase-hex name is a clean 404, no file access, no traversal.
+            for bad in ["", "zz", h.upper(), h[:63], h + "a", h + "%00", "..%2f..%2f" + h, "%2e%2e%2fetc%2fpasswd"]:
+                try:
+                    urllib.request.urlopen(f"{base}?h={bad}")
+                    assert False, f"{bad!r} should be refused"
+                except urllib.error.HTTPError as e:
+                    assert e.code == 404, (bad, e.code)
+            # R7: a symlink named as a valid 64-hex hash but pointing out of the images dir is refused, not followed.
+            secret = Path(tempfile.mkdtemp()) / "secret"
+            secret.write_bytes(b"SECRET")
+            os.symlink(secret, news.IMAGES_DIR / ("a" * 64))
+            try:
+                urllib.request.urlopen(f"{base}?h={'a' * 64}")
+                assert False, "a symlink out of the images dir must 404"
+            except urllib.error.HTTPError as e:
+                assert e.code == 404, e.code
+        finally:
+            srv.shutdown()
+    finally:
+        news.get_guarded = guarded
+        shutil.rmtree(news.IMAGES_DIR, ignore_errors=True)
+        news.IMAGES_DIR = tmp
+
+
+def test_fulltext():
+    import hashlib
+    import shutil
+    db = news.connect()
+    add_article(db, 1, None, "NRC", "Kabinet valt")                    # a real body with a hero + inline image
+    add_article(db, 2, None, "Telegraaf", "Betaalmuur")                # host walls us (403): retry later, back off
+    add_article(db, 3, None, "Blog", "Kort")                           # fetched, no usable body: mark 'nostore'
+    add_article(db, 4, None, "Oud", "Ouds", age=timedelta(days=5))     # outside OPEN_FOR: never attempted
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
+    heropng = b"\x89PNG\r\n\x1a\n" + b"\x01" * 100
+    content = news.PageContent(
+        blocks=[{"t": "para", "x": "p" * 20}, {"t": "img", "x": "https://nrc.nl/inline.png"}, {"t": "para", "x": "q" * 20}],
+        lead_image="https://nrc.nl/hero.png", text="pq")
+    imgbytes = {"https://nrc.nl/hero.png": heropng, "https://nrc.nl/inline.png": png}
+
+    def fake_fetch_page(url, teaser="", allow_private=False):
+        if url.endswith("/1"):
+            return content
+        if url.endswith("/2"):
+            raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+        return None  # /3: nothing extractable
+
+    def fake_fetch_image(url, allow_private=False):
+        data = imgbytes.get(url)
+        return (hashlib.sha256(data).hexdigest(), "png", data) if data else None
+
+    fp, fi, tmp = news.fetch_page, news.fetch_image, news.IMAGES_DIR
+    news.fetch_page, news.fetch_image, news.IMAGES_DIR = fake_fetch_page, fake_fetch_image, Path(tempfile.mkdtemp())
+    hero_h, inline_h = hashlib.sha256(heropng).hexdigest(), hashlib.sha256(png).hexdigest()
+    try:
+        news.fulltext(db)
+        state, stored, hero = db.execute("SELECT fetch_state, fulltext, hero FROM articles WHERE id = 1").fetchone()
+        blocks = json.loads(stored)["blocks"]
+        assert state == "text" and hero == hero_h, "stored, hero is the lead image's hash"
+        assert [b for b in blocks if b["t"] == "img"] == [{"t": "img", "x": inline_h}], "inline image rewritten to its hash"
+        assert [b["x"] for b in blocks if b["t"] == "para"] == ["p" * 20, "q" * 20], "paragraphs kept in order"
+        assert (news.IMAGES_DIR / hero_h).read_bytes() == heropng, "hero file written by its hash"
+        assert sorted(r[0] for r in db.execute("SELECT hash FROM images")) == sorted([hero_h, inline_h])
+        assert db.execute("SELECT fetch_state FROM articles WHERE id = 2").fetchone()[0] is None, "walled: left to retry"
+        assert db.execute("SELECT 1 FROM hosts WHERE host = 'x.nl' AND blocked_until > ?",
+                          (news.iso(news.now()),)).fetchone(), "the walling host is backed off, in the table"
+        assert db.execute("SELECT fetch_state FROM articles WHERE id = 3").fetchone()[0] == "nostore", "no body: not re-fetched"
+        assert db.execute("SELECT fetch_state FROM articles WHERE id = 4").fetchone()[0] is None, "too old: never attempted"
+        attempted = []
+        news.fetch_page = lambda url, teaser="", allow_private=False: attempted.append(url) or content
+        news.fulltext(db)  # host x.nl is backed off, so the still-NULL article 2 is skipped this run
+        assert attempted == [], "every candidate's host is under backoff: nothing fetched"
+    finally:
+        news.fetch_page, news.fetch_image = fp, fi
+        shutil.rmtree(news.IMAGES_DIR, ignore_errors=True)
+        news.IMAGES_DIR = tmp
+
+
+def test_reader_api():
+    import hashlib
+    import http.server
+    import shutil
+    db = news.connect()
+    tmp, news.IMAGES_DIR = news.IMAGES_DIR, Path(tempfile.mkdtemp())
+    try:
+        heropng = b"\x89PNG\r\n\x1a\n" + b"\x07" * 50
+        hero = hashlib.sha256(heropng).hexdigest()
+        news.store_image(db, hero, "png", heropng)
+        db.execute("INSERT INTO stories(id, updated, n, headline, summary) VALUES (1, ?, 1, 'Kop EN', 'S')",
+                   (news.iso(news.now()),))
+        blocks = json.dumps({"blocks": [{"t": "para", "x": "Volledige tekst."}, {"t": "img", "x": hero}]})
+        db.execute("INSERT INTO articles(id, url, outlet, region, title, title_en, summary, published, opinion, lang,"
+                   " story, fetch_state, fulltext, hero) VALUES (1,'https://nrc.nl/a','NRC','NL','Kop','Kop EN',"
+                   "'teaser',?,0,'nl',1,'text',?,?)", (news.iso(news.now()), blocks, hero))
+        a = news.article_json(db, 1)
+        assert a["lang"] == "nl" and a["title"] == "Kop" and a["title_en"] == "Kop EN", "original-language reader"
+        assert a["url"] == "https://nrc.nl/a" and a["hero"] == hero, "source URL for the browser button, plus the hero"
+        assert a["blocks"] == json.loads(blocks)["blocks"], "paragraphs and image hashes, in order"
+        assert news.article_json(db, 999) is None, "unknown id has no reader"
+        db.execute("UPDATE articles SET fetch_state = 'pruned', fulltext = NULL WHERE id = 1")
+        assert news.article_json(db, 1) is None, "a pruned body has no reader"
+        db.execute("UPDATE articles SET fetch_state = 'text', fulltext = ? WHERE id = 1", (blocks,))
+        st = next(s for s in news.api(db)["stories"] if s["id"] == 1)
+        assert st["hero"] == hero, "the story carries the lead article's image (M3)"
+        assert st["articles"][0] == dict(st["articles"][0], id=1, reader=True), "article id + reader flag for the app"
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), news.Page)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:  # the server opens its own empty :memory: db, so only the id validation (404 path) is exercised here
+            for bad in ["", "abc", "1'; DROP TABLE articles;--", "999"]:
+                try:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/article?id={urllib.parse.quote(bad)}")
+                    assert False, f"{bad!r} should 404"
+                except urllib.error.HTTPError as e:
+                    assert e.code == 404, (bad, e.code)
+        finally:
+            srv.shutdown()
+    finally:
+        shutil.rmtree(news.IMAGES_DIR, ignore_errors=True)
+        news.IMAGES_DIR = tmp
+
+
+def test_prune():
+    import hashlib
+    import shutil
+    db = news.connect()
+    tmp, news.IMAGES_DIR = news.IMAGES_DIR, Path(tempfile.mkdtemp())
+
+    def img(tag):  # a unique tiny PNG; writes the file and index row, returns the hash
+        data = b"\x89PNG\r\n\x1a\n" + tag
+        h = hashlib.sha256(data).hexdigest()
+        news.store_image(db, h, "png", data)
+        return h
+
+    def seed(aid, days, hero, inline):
+        blocks = json.dumps({"blocks": [{"t": "para", "x": "body"}, {"t": "img", "x": inline}]})
+        db.execute("INSERT INTO articles(id, url, published, fetch_state, fulltext, hero) VALUES (?,?,?,?,?,?)",
+                   (aid, f"https://x.nl/{aid}", news.iso(news.now() - timedelta(days=days)), "text", blocks, hero))
+
+    try:
+        hero_live, inline_live = img(b"A"), img(b"B")   # article <3d: both kept
+        hero_mid, inline_mid = img(b"C"), img(b"D")     # article 3-7d: hero kept, inline dropped
+        hero_old = img(b"E")                            # article >7d: dropped with the row
+        (news.IMAGES_DIR / "orphanfile").write_bytes(b"x")              # a file with no row (R15)
+        (news.IMAGES_DIR / (hero_live + ".part")).write_bytes(b"x")     # a leftover temp (R15)
+        seed(1, 2, hero_live, inline_live)
+        seed(2, 4, hero_mid, inline_mid)
+        seed(3, 8, hero_old, "deadbeef")
+        db.execute("INSERT INTO articles(id, url, published, fetch_state, fulltext) VALUES (5, 'https://x.nl/5', ?,"
+                   " 'text', 'not json {')", (news.iso(news.now() - timedelta(days=1)),))  # corrupt body, <3d (R17)
+        db.execute("INSERT INTO quotes(id, story, article, quote, quote_en) VALUES (1, 9, 3, 'q', 'q')")
+        db.execute("INSERT INTO stories(id, updated, n) VALUES (9, ?, 0)", (news.iso(news.now()),))  # 0-article story (R17)
+        db.commit()
+        news.prune(db)
+        assert db.execute("SELECT fetch_state FROM articles WHERE id = 1").fetchone()[0] == "text", "<3d untouched (R14)"
+        s2, ft2 = db.execute("SELECT fetch_state, fulltext FROM articles WHERE id = 2").fetchone()
+        assert s2 == "pruned" and ft2 is None, "3-7d: full text dropped, not re-fetched (R14)"
+        assert db.execute("SELECT 1 FROM articles WHERE id = 3").fetchone() is None, ">7d row gone (R14)"
+        assert db.execute("SELECT 1 FROM quotes WHERE article = 3").fetchone() is None, "its quotes gone too (R16)"
+        assert db.execute("SELECT 1 FROM articles WHERE id = 5").fetchone(), "a <3d row with a corrupt body survives, no crash (R17)"
+        assert sorted(r[0] for r in db.execute("SELECT hash FROM images")) == sorted([hero_live, inline_live, hero_mid])
+        for h in (hero_live, inline_live, hero_mid):
+            assert (news.IMAGES_DIR / h).exists(), ("kept image missing its file", h)
+        for h in (inline_mid, hero_old):
+            assert not (news.IMAGES_DIR / h).exists(), ("pruned image file survived", h)
+        rows = {r[0] for r in db.execute("SELECT hash FROM images")}
+        assert {f.name for f in news.IMAGES_DIR.iterdir()} == rows, "no orphan file or .part left, every file has a row (R15)"
+    finally:
+        shutil.rmtree(news.IMAGES_DIR, ignore_errors=True)
+        news.IMAGES_DIR = tmp
 
 
 def test_write():
@@ -380,8 +663,13 @@ def test_write():
         return json.dumps(reply), (1000, 500)
 
     news.call_mistral = fake
+    def read_stub(url, teaser=""):  # stands in for fetch_page: a substantial page is kept, a teaser-length one dropped
+        asked.append(url)
+        text = pages[url]
+        return news.PageContent([{"t": "para", "x": text}], None, text) if len(text) > 200 else None
+
     fetch_page, pages_per_story = news.fetch_page, news.PAGES_PER_STORY
-    news.fetch_page, news.PAGES_PER_STORY = lambda url: asked.append(url) or pages[url], 2
+    news.fetch_page, news.PAGES_PER_STORY = read_stub, 2
     news.write(db)
     news.fetch_page, news.PAGES_PER_STORY = fetch_page, pages_per_story
     [(read_prompt, read), (_, first)] = calls
@@ -1127,8 +1415,10 @@ def test_x_posts():
     news.ask = lambda db, model, kind, payload, tokens: asked.append(payload) or {"stories": []}
     story = {"articles": [{"url": "https://x.com/PECZwolle/status/1", "outlet": "PEC Zwolle", "title": "Post", "text": "Post"},
                           {"url": "https://rtvoost.nl/1", "outlet": "RTV Oost", "title": "Debuut", "text": "Debuut"}]}
-    news.read_pages(None, "model", [story])
-    news.ask = ask
+    fp = news.fetch_page
+    news.fetch_page = lambda url, teaser="", allow_private=False: None  # no network: the pick is what's under test
+    news.read_pages(news.connect(), "model", [story])
+    news.ask, news.fetch_page = ask, fp
     assert [a["outlet"] for a in asked[0]["stories"][0]["articles"]] == ["RTV Oost"], "an X post isn't offered to read"
 
     item = lambda url, title: dict(url=url, title=title, summary="", published=t, outlet=None)
@@ -1159,6 +1449,11 @@ test_translate_before_grouping()
 test_language_backfill()
 test_mistral_articles()
 test_fetch_page()
+test_fetch_hardening()
+test_images()
+test_fulltext()
+test_prune()
+test_reader_api()
 test_x_posts()
 test_write()
 test_claude_writer()

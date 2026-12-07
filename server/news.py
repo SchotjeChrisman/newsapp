@@ -5,12 +5,15 @@ import asyncio
 import email.utils
 import fnmatch
 import gzip
+import hashlib
 import html
 import http.client
+import ipaddress
 import json
 import os
 import re
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -23,18 +26,19 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 import zlib
-from collections import defaultdict
+from collections import defaultdict, namedtuple
 from contextlib import closing
 from datetime import datetime, time as clock, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlencode, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlsplit
 
 import numpy as np
 import trafilatura
 import twscrape
 
 DB = os.environ.get("NEWS_DB", "/data/news.db")
+IMAGES_DIR = Path(DB).with_name("images")  # cached article images, one file per content hash
 SOURCES = Path(__file__).with_name("sources.toml")
 # Mean cosine similarity between an article and a story's articles needed to join it.
 THRESHOLD = float(os.environ.get("NEWS_THRESHOLD", "0.6"))
@@ -76,10 +80,26 @@ ELSEWHERE_SOURCES = 30
 ELSEWHERE_SUBJECT_SOURCES = 5
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36"
 CONSENT_WALL = "myprivacy.dpgmedia.nl"  # DPG Media's cookie wall before AD, NU.nl, Volkskrant, Tweakers and more
-PAYWALLED = re.compile(rb"isAccessibleForFree\W{1,20}false", re.I)  # how publishers mark paid articles for Google
-PAGE_MAX = 12000
+PAGE_MAX = 12000  # the writer's budget: it reads at most this many characters of an article
+READER_MAX = 50000  # the reader stores up to this much of an article's full text
+# The extracted body is kept only when it clears an absolute floor AND is clearly longer than the RSS teaser,
+# so a paywall stub (the first paragraph or two, ~1-1.4k chars seen on hard walls) is never shown as the article.
+FULLTEXT_MIN = 1500
+FULLTEXT_RATIO = 2.0
+IMG_MD = re.compile(r"!\[[^\]]*\]\(\s*([^)\s]+)")  # an image in trafilatura's markdown: ![alt](url)
+OG_IMAGE = re.compile(rb"""<meta[^>]+property=['"]og:image['"][^>]+content=['"]([^'"]+)['"]"""
+                      rb"""|<meta[^>]+content=['"]([^'"]+)['"][^>]+property=['"]og:image['"]""", re.I)
+HEX64 = re.compile(r"[0-9a-f]{64}")  # a cached image is named by the lowercase sha256 hex of its exact bytes
+MAX_BYTES = 5_000_000  # cap on a single page or image download, before gunzip
+# Non-public ranges ipaddress's is_private/is_reserved/etc. miss: carrier-grade NAT, deprecated IPv6
+# site-local (fec0::/10), and the deprecated 6to4 relay anycast block.
+BLOCKED_NETS = tuple(ipaddress.ip_network(n) for n in ("100.64.0.0/10", "fec0::/10", "192.88.99.0/24"))
 PAGES_PER_STORY = 3
 PAGES_WITHIN = 600  # seconds for all article pages of a run together
+FULLTEXT_WITHIN = 600  # seconds for the whole full-text phase of a collect run; articles not reached wait a cycle
+HOST_BACKOFF = timedelta(hours=6)  # a host that walls or rate-limits us is left alone this long, across runs
+PRUNE_FULLTEXT = timedelta(days=3)  # stored full text + inline images are dropped past this age
+PRUNE_ARTICLE = timedelta(days=7)  # article rows, their quotes, and hero images are dropped past this age
 EXTRACTING = threading.Lock()  # trafilatura isn't thread-safe: extracting in parallel threads crashed the process
 X_HOSTS = {"x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
 X_ACCOUNTS = Path(DB).with_name("x_accounts.db")  # twscrape keeps the X login's session and rate limits here
@@ -151,9 +171,12 @@ CREATE TABLE IF NOT EXISTS spend(day TEXT PRIMARY KEY, usd REAL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS reports(day TEXT PRIMARY KEY, body TEXT);
 CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(text, tokenize='unicode61 remove_diacritics 2');
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS images(hash TEXT PRIMARY KEY, kind TEXT, bytes INTEGER, fetched TEXT);
+CREATE TABLE IF NOT EXISTS hosts(host TEXT PRIMARY KEY, blocked_until TEXT);
 """
 # Columns added after the first release; connect() adds them to older databases.
-COLUMNS = {"articles": ["lang TEXT", "title_en TEXT", "summary_en TEXT", "written INTEGER DEFAULT 0"],
+COLUMNS = {"articles": ["lang TEXT", "title_en TEXT", "summary_en TEXT", "written INTEGER DEFAULT 0",
+                        "fulltext TEXT", "fetch_state TEXT", "fetched_at TEXT", "hero TEXT"],
            "stories": ["headline TEXT", "summary TEXT", "region TEXT", "summary_articles TEXT", "interests TEXT",
                        "notable INTEGER", "background TEXT"],
            "spend": ["claude_usd REAL DEFAULT 0"]}
@@ -372,29 +395,186 @@ def google_news_target(url):
     return json.loads(json.loads(reply.split("\n\n", 1)[1])[0][2])[1]
 
 
-def fetch_page(url):
-    """The text of an article's page, "" when the publisher marks it as paid."""
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
+def check_public(host):
+    """True only if every address the host resolves to is public and routable. Guards against SSRF: a URL,
+    or a redirect, that points at the server's own loopback, a private LAN, link-local, CGNAT or the tailnet."""
+    if not host:
+        return False
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror:
+        return False
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            return False  # an address we can't parse (e.g. a scope id) is treated as non-public: fail closed
+        if ip.version == 6 and ip.ipv4_mapped:  # ::ffff:127.0.0.1 and the like carry a v4 address to check
+            ip = ip.ipv4_mapped
+        if (ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_multicast
+                or ip.is_unspecified or any(ip in net for net in BLOCKED_NETS if ip.version == net.version)):
+            return False
+    return bool(infos)
+
+
+class GuardedRedirect(urllib.request.HTTPRedirectHandler):
+    """Re-checks the scheme and host on every redirect hop, so a public URL can't bounce a fetch to a private
+    address."""
+
+    def __init__(self, allow_private):
+        self.allow_private = allow_private
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parts = urlsplit(newurl)
+        if parts.scheme not in ("http", "https"):
+            raise urllib.error.URLError(f"redirect to a non-http(s) URL: {newurl}")
+        if not self.allow_private and not check_public(parts.hostname):
+            raise urllib.error.URLError(f"redirect to a non-public host: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def get_guarded(url, allow_private=False):
+    """Fetch url over http(s) only, refusing any host that resolves to a private/loopback/link-local/CGNAT
+    address (re-checked after each redirect) and reading at most MAX_BYTES. Returns (final_url, data).
+    allow_private is for tests against a local server; production never passes it."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https"):
+        raise urllib.error.URLError(f"refusing a non-http(s) URL: {url}")
+    if not allow_private and not check_public(parts.hostname):
+        raise urllib.error.URLError(f"refusing a non-public host: {url}")
+    opener = urllib.request.build_opener(GuardedRedirect(allow_private), urllib.request.HTTPCookieProcessor())
+    with opener.open(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=20) as r:
+        final, data, deadline = r.url, b"", time.monotonic() + 60
+        while len(data) < MAX_BYTES and (chunk := r.read1(65536)):
+            if time.monotonic() > deadline:
+                raise TimeoutError("download took over 60 seconds")
+            data += chunk
+    data = data[:MAX_BYTES]
+    if data[:2] == b"\x1f\x8b":  # some servers send gzip unasked; cap what it unpacks to
+        data = zlib.decompressobj(wbits=31).decompress(data, 20_000_000)
+    return final, data
+
+
+PageContent = namedtuple("PageContent", "blocks lead_image text")
+
+
+def _article_blocks(md):
+    """Trafilatura markdown -> ordered blocks: {'t':'para','x':text} and {'t':'img','x':url}, in reading order."""
+    blocks = []
+    for chunk in md.split("\n\n"):
+        pos = 0
+        for m in IMG_MD.finditer(chunk):
+            if (pre := chunk[pos:m.start()].strip().lstrip("#").strip()):
+                blocks.append({"t": "para", "x": pre})
+            blocks.append({"t": "img", "x": m.group(1)})
+            pos = m.end()
+        if (tail := chunk[pos:].strip().lstrip("#").strip()):
+            blocks.append({"t": "para", "x": tail})
+    return blocks
+
+
+def _og_image(data, base):
+    """The page's og:image, made absolute; None when it has none."""
+    if m := OG_IMAGE.search(data):
+        return urljoin(base, html.unescape((m.group(1) or m.group(2)).decode("utf-8", "replace")))
+    return None
+
+
+def _cap_blocks(blocks, cap):
+    """Keep image blocks; truncate paragraph text so the total body stays within cap characters."""
+    out, used = [], 0
+    for b in blocks:
+        if b["t"] == "img":
+            out.append(b)
+        elif used < cap:
+            out.append({"t": "para", "x": b["x"][:cap - used]})
+            used += len(out[-1]["x"])
+    return out
+
+
+def fetch_page(url, teaser="", allow_private=False):
+    """An article's page as structured content (paragraphs + inline image URLs + a lead image), or None when
+    the page carries no real body: a hard-paywall stub, a teaser-length scrap, or nothing extractable."""
     if urlsplit(url).netloc == "news.google.com":
         url = google_news_target(url)
-
-    def get(u):
-        with opener.open(urllib.request.Request(u, headers={"User-Agent": UA}), timeout=20) as r:
-            data = r.read(5_000_000)
-            url = r.url
-        if data[:2] == b"\x1f\x8b":
-            data = zlib.decompressobj(wbits=31).decompress(data, 20_000_000)
-        return url, data
-
-    url, data = get(url)
+    final, data = get_guarded(url, allow_private)
     # The wall's page sends the browser on to this link once its consent script has run, and when that script fails.
-    if urlsplit(url).netloc == CONSENT_WALL and (link := re.search(rb"decodeURIComponent\('([^']+)'\)", data)):
-        url, data = get(unquote(link.group(1).decode()))
-    if PAYWALLED.search(data):
-        return ""
+    if urlsplit(final).netloc == CONSENT_WALL and (link := re.search(rb"decodeURIComponent\('([^']+)'\)", data)):
+        final, data = get_guarded(unquote(link.group(1).decode()), allow_private)
     with EXTRACTING:
-        text = trafilatura.extract(data, url=url, include_comments=False)
-    return (text or "")[:PAGE_MAX]
+        md = trafilatura.extract(data, url=final, output_format="markdown",
+                                 include_comments=False, include_images=True, favor_precision=True)
+    if not md:
+        return None
+    blocks = _article_blocks(md)
+    text = "\n\n".join(b["x"] for b in blocks if b["t"] == "para")
+    # Keep only a body that clears the floor AND clearly beats the teaser; a stub is never the article.
+    if len(text) < FULLTEXT_MIN or len(text) <= len(teaser) * FULLTEXT_RATIO:
+        return None
+    blocks = _cap_blocks(blocks, READER_MAX)
+    text = "\n\n".join(b["x"] for b in blocks if b["t"] == "para")[:READER_MAX]
+    lead = _og_image(data, final) or next((b["x"] for b in blocks if b["t"] == "img"), None)
+    return PageContent(blocks, lead, text)
+
+
+def stored_blocks(fulltext):
+    """The block list of a stored full-text JSON, or [] when it is missing or malformed. Every consumer goes
+    through here, so one corrupt row degrades to an empty reader instead of crashing the reader, writer or prune."""
+    try:
+        blocks = json.loads(fulltext or "")["blocks"]
+        return [b for b in blocks if isinstance(b, dict) and isinstance(b.get("x"), str)] if isinstance(blocks, list) else []
+    except (ValueError, TypeError, KeyError):
+        return []
+
+
+def image_kind(data):
+    """The image format of these bytes by their magic number, or None when they are not an image we store."""
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def fetch_image(url, allow_private=False):
+    """Fetch an image and verify it really is one by its magic bytes (never the Content-Type). Returns
+    (sha256-hex, kind, bytes) or None for a non-image, a body at or over the cap, or a failed fetch. Touches no
+    DB and no disk, so the full-text phase can call it from a worker thread holding no database handle."""
+    try:
+        _, data = get_guarded(url, allow_private)
+    except Exception:  # a bad URL, a timeout, the network, or an SSRF refusal
+        return None
+    kind = image_kind(data)
+    if kind is None or len(data) >= MAX_BYTES:  # at the cap means the stream was truncated: not a whole image
+        return None
+    return hashlib.sha256(data).hexdigest(), kind, data
+
+
+def store_image(db, digest, kind, data):
+    """Write an already-fetched image under the sha256 of its bytes and index it. Does no network I/O, so it is
+    safe inside a transaction: the write lock is never held across a fetch."""
+    IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+    path = IMAGES_DIR / digest
+    if not path.exists():  # content-addressed: identical bytes are one file, written once
+        tmp = path.with_name(digest + ".part")
+        tmp.write_bytes(data)
+        tmp.replace(path)  # atomic rename: a reader never sees a half-written image
+    db.execute("INSERT OR IGNORE INTO images(hash, kind, bytes, fetched) VALUES (?, ?, ?, ?)",
+               (digest, kind, len(data), iso(now())))
+
+
+def cache_image(db, url, allow_private=False):
+    """Fetch, verify and store an image; return its content hash or None. For single on-demand use (a hero); the
+    full-text phase uses fetch_image + store_image so it keeps every fetch out of the write transaction."""
+    got = fetch_image(url, allow_private)
+    if got is None:
+        return None
+    store_image(db, *got)
+    return got[0]
 
 
 def collect(db):
@@ -443,6 +623,105 @@ def collect(db):
     db.commit()
     failed = sum(1 for _, e in fetched if e)
     print(f"collect: {new} new articles, {len(sources) - failed}/{len(sources)} sources ok", flush=True)
+
+
+def fulltext(db):
+    """Collect's second phase: store the full text and images of recently collected articles that have none yet, so
+    the writer and the in-app reader work from real article bodies, not teasers. The SQLite write lock is never held
+    across a network fetch — the to-do list is read up front, worker threads fetch pages and images holding no DB
+    handle, and every DB write below happens with no fetch in between. Per-host backoff lives in the `hosts` table,
+    so a walling or rate-limiting host stays skipped across runs, not just within one."""
+    blocked = {h for (h,) in db.execute("SELECT host FROM hosts WHERE blocked_until > ?", (iso(now()),))}
+    todo = [(i, url, teaser) for i, url, teaser in
+            db.execute("SELECT id, url, COALESCE(summary, '') FROM articles WHERE fetch_state IS NULL"
+                       " AND published >= ? AND url NOT LIKE 'https://x.com/%'", (iso(now() - OPEN_FOR),))
+            if urlsplit(url).netloc not in blocked]
+    if not todo:
+        return
+    queue, results, lock = list(todo), [], threading.Lock()
+    deadline = time.monotonic() + FULLTEXT_WITHIN
+
+    def work():  # holds no DB handle: all its I/O is network, none is the database
+        while time.monotonic() < deadline:
+            with lock:
+                if not queue:
+                    return
+                i, url, teaser = queue.pop(0)
+            block = None
+            try:
+                content = fetch_page(url, teaser)
+            except urllib.error.HTTPError as e:
+                content = None
+                if e.code in (401, 402, 403, 429):  # a bot wall, a paywall or a rate limit: back the host off
+                    block = urlsplit(e.url).netloc
+            except Exception:  # a timeout or the network: no page this run, no host-wide blame
+                content = None
+            images = {}
+            if content:
+                for u in ({content.lead_image} | {b["x"] for b in content.blocks if b["t"] == "img"}) - {None}:
+                    if (got := fetch_image(u)):
+                        images[u] = got
+            with lock:
+                results.append((i, content, images, block))
+
+    threads = [threading.Thread(target=work, daemon=True) for _ in range(12)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(max(0, deadline - time.monotonic()))
+
+    stored = 0
+    for i, content, images, block in list(results):  # write-back: no network fetch happens in this loop
+        try:
+            with db:  # one short transaction per article, committed before the next; no fetch inside it
+                if block:  # leave fetch_state NULL so the article retries once the host's backoff lifts
+                    db.execute("INSERT INTO hosts(host, blocked_until) VALUES (?, ?)"
+                               " ON CONFLICT(host) DO UPDATE SET blocked_until = excluded.blocked_until",
+                               (block, iso(now() + HOST_BACKOFF)))
+                    continue
+                if content is None:  # fetched, but no usable body: don't fetch this page again
+                    db.execute("UPDATE articles SET fetch_state = 'nostore', fetched_at = ? WHERE id = ?",
+                               (iso(now()), i))
+                    continue
+                for digest, kind, data in images.values():
+                    store_image(db, digest, kind, data)
+                hero = images.get(content.lead_image, (None,))[0]
+                blocks = [{"t": "img", "x": images[b["x"]][0]} if b["t"] == "img" and b["x"] in images else b
+                          for b in content.blocks if b["t"] != "img" or b["x"] in images]
+                db.execute("UPDATE articles SET fulltext = ?, hero = ?, fetch_state = 'text', fetched_at = ?"
+                           " WHERE id = ?", (json.dumps({"blocks": blocks}, ensure_ascii=False), hero, iso(now()), i))
+                stored += 1
+        except sqlite3.OperationalError:  # the DB was busy; fetch_state stays NULL, so the next cycle retries
+            pass
+    print(f"fulltext: stored {stored} of {len(todo)} articles", flush=True)
+
+
+def prune(db):
+    """Retention: drop stored full text and inline images past 3 days, and article rows (with their quotes) and
+    hero images past 7 days. Chris accepts old stories degrading. Leaves no orphan — every image row keeps its file
+    and every file its row — and every article still listed keeps its hero, which lives until the row is deleted."""
+    with db:
+        old = [i for (i,) in db.execute("SELECT id FROM articles WHERE published < ?", (iso(now() - PRUNE_ARTICLE),))]
+        for part in [old[i:i + 500] for i in range(0, len(old), 500)]:  # stay under SQLite's variable limit
+            q = ",".join("?" * len(part))
+            db.execute(f"DELETE FROM quotes WHERE article IN ({q})", part)  # no FK cascade: delete quotes explicitly
+            db.execute(f"DELETE FROM articles WHERE id IN ({q})", part)
+        # Past 3 days: clear the reader's full text; its inline images then fall out of the keep set below. 'pruned'
+        # keeps the full-text phase (fetch_state IS NULL) from re-fetching a body we just dropped.
+        db.execute("UPDATE articles SET fulltext = NULL, fetch_state = 'pruned' WHERE fulltext IS NOT NULL"
+                   " AND published < ?", (iso(now() - PRUNE_FULLTEXT),))
+        keep = {h for (h,) in db.execute("SELECT hero FROM articles WHERE hero IS NOT NULL")}
+        for (blob,) in db.execute("SELECT fulltext FROM articles WHERE fulltext IS NOT NULL"):
+            keep.update(b["x"] for b in stored_blocks(blob) if b["t"] == "img")
+        for (h,) in db.execute("SELECT hash FROM images").fetchall():  # fetchall: we delete from images while iterating
+            if h not in keep:
+                db.execute("DELETE FROM images WHERE hash = ?", (h,))
+                (IMAGES_DIR / h).unlink(missing_ok=True)
+    rows = {h for (h,) in db.execute("SELECT hash FROM images")}
+    if IMAGES_DIR.exists():  # sweep orphan files: a leftover .part, or a file whose row deletion outran its unlink
+        for f in IMAGES_DIR.iterdir():
+            if f.name not in rows:
+                f.unlink(missing_ok=True)
 
 
 _model = None
@@ -934,10 +1213,15 @@ def mistral_articles(rows):
     return kept
 
 
+def fulltext_paragraphs(stored):
+    """The paragraph text of a stored full-text blocks JSON, for the writer (images left out)."""
+    return "\n\n".join(b["x"] for b in stored_blocks(stored) if b["t"] == "para")
+
+
 def read_pages(db, model, stories):
     """The model picks from their headlines and teasers the articles it wants to read in full, and their pages replace
-    those teasers, so a story is written from its articles and not only from its feeds. A page that's paid, blocked,
-    slow or holds no more than the teaser leaves the teaser; so does a failed or unaffordable request."""
+    those teasers, so a story is written from its articles and not only from its feeds. A page that's blocked,
+    slow or holds no more than a teaser-length stub leaves the teaser; so does a failed or unaffordable request."""
     wanted = []
     for batch in batches(stories, 40, 200):
         keyed, payload, n = {}, [], 0
@@ -966,7 +1250,19 @@ def read_pages(db, model, stories):
                 if isinstance(k, str) and k in keyed and len(chosen[keyed[k][0]]) < PAGES_PER_STORY:
                     chosen[keyed[k][0]][k] = keyed[k][1]
         wanted += [a for i in sorted(chosen) for a in chosen[i].values()]
-    picked, read, blocked = len(wanted), [], set()
+    picked = len(wanted)
+    # Reuse the body collect's full-text phase already stored; only a picked page without one is fetched now.
+    stored = dict(db.execute("SELECT url, fulltext FROM articles WHERE fetch_state = 'text' AND fulltext IS NOT NULL"))
+    read, to_fetch = [], []
+    for a in wanted:
+        if a["url"] in stored:
+            a["text"] = fulltext_paragraphs(stored[a["url"]])[:PAGE_MAX]
+            read.append(a)
+        else:
+            to_fetch.append(a)
+    reused, wanted = len(read), to_fetch
+    # Share the full-text phase's per-host backoff: don't re-hit a host it already found walls or rate-limits us.
+    blocked = {h for (h,) in db.execute("SELECT host FROM hosts WHERE blocked_until > ?", (iso(now()),))}
     deadline = time.monotonic() + PAGES_WITHIN
 
     def work():
@@ -979,7 +1275,7 @@ def read_pages(db, model, stories):
             if a["outlet"] in blocked or urlsplit(a["url"]).netloc in blocked:
                 continue
             try:
-                text = fetch_page(a["url"])
+                content = fetch_page(a["url"], a["text"])  # the teaser gates out a stub no longer than it
             except urllib.error.HTTPError as e:
                 if e.code in (401, 402, 403, 429):  # a bot wall, a paywall or a rate limit: skip the site this run
                     host = urlsplit(e.url).netloc  # Google limiting its links says nothing about the outlet
@@ -987,8 +1283,8 @@ def read_pages(db, model, stories):
                 continue
             except Exception:  # a timeout or the network
                 continue
-            if len(text) > max(len(a["text"]), 500):
-                a["text"] = text
+            if content:  # the writer reads at most PAGE_MAX; the reader's full copy is stored by fulltext()
+                a["text"] = content.text[:PAGE_MAX]
                 read.append(a)
 
     # ponytail: a stuck daemon thread lingers until its server gives up, like in collect; what it reads late is unused
@@ -997,7 +1293,7 @@ def read_pages(db, model, stories):
         thread.start()
     for thread in threads:
         thread.join(max(0, deadline - time.monotonic()))
-    print(f"read: {len(read)} of {picked} picked pages", flush=True)
+    print(f"read: {len(read)} of {picked} picked pages ({reused} reused from storage)", flush=True)
 
 
 def available_writers():
@@ -1372,7 +1668,7 @@ def lean_counts(pairs, lean):
 
 
 def article_html(a):
-    _, outlet, _, title, url, published, opinion, _, _ = a
+    _, outlet, _, title, url, published, opinion, _, _, *_ = a  # trailing hero + fetch_state unused on the check page
     tag = ' <span class="tag">opinion</span>' if opinion else ""
     return (f'<li><span class="outlet">{esc(outlet)}</span> <a href="{esc(url)}" target="_blank" rel="noreferrer">'
             f'{esc(title)}</a>{tag} <time>{when(published)}</time></li>')
@@ -1435,7 +1731,7 @@ def shown(db, ids=None):
     else:
         where, params = f"s.id IN ({','.join('?' * len(ids))})", tuple(ids)
     rows = db.execute(f"""SELECT a.story, a.outlet, a.region, COALESCE(a.title_en, a.title), a.url, a.published,
-                                 a.opinion, a.title, a.id
+                                 a.opinion, a.title, a.id, a.hero, a.fetch_state
                           FROM articles a JOIN stories s ON s.id = a.story
                           WHERE {where} ORDER BY a.published""", params).fetchall()
     by_story = defaultdict(list)
@@ -1611,13 +1907,26 @@ def story_json(s, lean):
     return {
         "id": s["id"], "headline": s["headline"] or arts[0][3], "summary": s["summary"], "background": s["background"],
         "tabs": s["regions"] + s["interests"], "coverage": round(s.get("coverage", 0), 3),
+        "hero": next((a[9] for a in arts if a[9]), None),  # the lead article's image, by content hash (M3)
         "lift": {subject: round(lift, 3) for subject, lift in s.get("lift", {}).items()},
         "sources": s["sources"], "updated": arts[-1][5], "lean": lean_counts([(a[1], a[7]) for a in arts], lean), "summary_from": refs(s["summary_articles"]),
         "updates": [{"at": at, "text": text, "from": refs(ids)} for at, text, ids in s["updates"]],
         "quotes": [{"text": quote_en, "outlet": outlet, "url": url, "translated": normalized(quote) != normalized(quote_en)}
                    for quote, quote_en, outlet, url in s["quotes"]],
-        "articles": [{"outlet": a[1], "title": a[3], "url": a[4], "published": a[5], "opinion": bool(a[6]),
-                      "lean": lean.get(outlet_key(a[1]))} for a in arts]}
+        "articles": [{"id": a[8], "outlet": a[1], "title": a[3], "url": a[4], "published": a[5], "opinion": bool(a[6]),
+                      "reader": a[10] == "text", "lean": lean.get(outlet_key(a[1]))} for a in arts]}
+
+
+def article_json(db, article_id):
+    """One article's stored reader content: its blocks (paragraphs and image hashes), in its original language, with
+    the source URL for the browser button. None when the article is gone or its full text was never stored or pruned."""
+    row = db.execute("SELECT outlet, COALESCE(title_en, title), title, url, published, lang, hero, fulltext, fetch_state"
+                     " FROM articles WHERE id = ?", (article_id,)).fetchone()
+    if row is None or row[8] != "text" or not row[7]:
+        return None
+    outlet, title_en, title, url, published, lang, hero, fulltext, _ = row
+    return {"id": article_id, "outlet": outlet, "title": title, "title_en": title_en, "url": url,
+            "published": published, "lang": lang, "hero": hero, "blocks": stored_blocks(fulltext)}
 
 
 def index(db):
@@ -1831,7 +2140,9 @@ class Page(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlsplit(self.path)
         path = url.path
-        if path not in ("/", "/api/stories", "/api/report", "/api/search", "/api/settings"):
+        if path == "/api/image":
+            return self.serve_image((parse_qs(url.query).get("h") or [""])[0])
+        if path not in ("/", "/api/stories", "/api/report", "/api/search", "/api/settings", "/api/article"):
             return self.send_error(404)
         with closing(connect()) as db:
             if path == "/":
@@ -1841,6 +2152,10 @@ class Page(BaseHTTPRequestHandler):
                     data = {"stories": search(db, " ".join(parse_qs(url.query).get("q", [])))}
                 elif path == "/api/settings":
                     data = settings_json(db)
+                elif path == "/api/article":
+                    data = article_json(db, (parse_qs(url.query).get("id") or [""])[0])
+                    if data is None:  # unknown id, or a body never stored or pruned
+                        return self.send_error(404)
                 else:
                     data = api(db) if path == "/api/stories" else latest_report(db)
                 body, kind = json.dumps(data, ensure_ascii=False).encode(), "application/json"
@@ -1869,13 +2184,32 @@ class Page(BaseHTTPRequestHandler):
             data, status = {"error": "The server is busy with the news. Try again in a minute."}, 503
         self.send(json.dumps(data, ensure_ascii=False).encode(), "application/json", status)
 
-    def send(self, body, kind, status=200):
-        packed = "gzip" in self.headers.get("Accept-Encoding", "")
+    def serve_image(self, h):
+        """A cached image by its content hash. Only an exact 64-char lowercase hex name reaches the filesystem, so
+        no caller input can name a path, traverse out of the images dir, or disclose another file."""
+        if not HEX64.fullmatch(h):
+            return self.send_error(404)
+        target = (IMAGES_DIR / h).resolve()
+        if target.parent != IMAGES_DIR.resolve():  # a symlink out of the dir resolves elsewhere: refuse it
+            return self.send_error(404)
+        try:
+            data = target.read_bytes()
+        except OSError:
+            return self.send_error(404)  # not cached (or gone); nothing about why
+        # Fixed type, never derived from the bytes or the caller, plus nosniff: the native app decodes by content.
+        self.send(data, "application/octet-stream", nosniff=True, immutable=True, compress=False)
+
+    def send(self, body, kind, status=200, nosniff=False, immutable=False, compress=True):
+        packed = compress and "gzip" in self.headers.get("Accept-Encoding", "")
         if packed:
             body = gzip.compress(body)
         try:
             self.send_response(status)
             self.send_header("Content-Type", kind)
+            if nosniff:
+                self.send_header("X-Content-Type-Options", "nosniff")
+            if immutable:  # content-addressed: the bytes for a hash never change
+                self.send_header("Cache-Control", "public, max-age=31536000, immutable")
             if packed:
                 self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Length", str(len(body)))
@@ -1900,6 +2234,7 @@ def run():
         try:
             with closing(connect()) as db:
                 collect(db)
+                fulltext(db)
                 started = datetime.now().astimezone()
                 if grouped is None or grouped < group_slot(started):
                     group(db)
@@ -1908,6 +2243,7 @@ def run():
                     with TAGGING:
                         tag(db)
                     index(db)
+                    prune(db)
                 morning(db)
         except Exception:
             traceback.print_exc()
@@ -1923,5 +2259,5 @@ if __name__ == "__main__":
             if command == "page":
                 print(render(db))
             else:
-                {"collect": collect, "group": group, "regroup": regroup, "translate": translate, "write": write,
-                 "tag": tag, "morning": morning, "index": index}[command](db)
+                {"collect": collect, "fulltext": fulltext, "prune": prune, "group": group, "regroup": regroup,
+                 "translate": translate, "write": write, "tag": tag, "morning": morning, "index": index}[command](db)
