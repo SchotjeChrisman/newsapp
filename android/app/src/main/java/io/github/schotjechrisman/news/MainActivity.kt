@@ -116,6 +116,13 @@ class NewsState(context: Context) {
         private set
     var settingsError by mutableStateOf<String?>(null)
         private set
+    /** The article open in the reader; null while it loads or when none is open. */
+    var reader by mutableStateOf<Reader?>(null)
+        private set
+    var readerLoading by mutableStateOf(false)
+        private set
+    var readerError by mutableStateOf<String?>(null)
+        private set
 
     fun changeServer(address: String) {
         val trimmed = address.trim().trimEnd('/')
@@ -177,6 +184,25 @@ class NewsState(context: Context) {
         }
     }
 
+    /** Loads one article's stored full text for the reader. */
+    suspend fun loadArticle(id: Long) {
+        val from = server
+        if (from.isBlank()) return
+        reader = null
+        readerError = null
+        readerLoading = true
+        try {
+            val loaded = withContext(Dispatchers.IO) { parseArticle(download(from, "/api/article?id=$id", timeout = 20_000)) }
+            if (server == from) reader = loaded
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (server == from) readerError = explain(e, from, "open the article")
+        } finally {
+            if (server == from) readerLoading = false
+        }
+    }
+
     suspend fun loadSettings() {
         val from = server
         if (from.isBlank()) return
@@ -214,7 +240,7 @@ class NewsState(context: Context) {
     }
 }
 
-enum class Screen { Stories, Story, Report, Search, Feeds, Server, Settings, Interests, Sources, Prompts, Prompt }
+enum class Screen { Stories, Story, Reader, Report, Search, Feeds, Server, Settings, Interests, Sources, Prompts, Prompt }
 
 /** The settings' own pages, which need the settings loaded. */
 private val settingsPages = setOf(Screen.Interests, Screen.Sources, Screen.Prompts, Screen.Prompt)
@@ -226,6 +252,8 @@ fun App(state: NewsState) {
     var screen by rememberSaveable { mutableStateOf(if (state.server.isBlank()) Screen.Server else Screen.Stories) }
     var storyId by rememberSaveable { mutableLongStateOf(0L) }
     var storyFrom by rememberSaveable { mutableStateOf(Screen.Stories) }
+    var readerId by rememberSaveable { mutableLongStateOf(0L) }
+    var readerUrl by rememberSaveable { mutableStateOf("") }
     var tab by rememberSaveable { mutableStateOf("All") }
     var query by rememberSaveable { mutableStateOf("") }
     var promptKind by rememberSaveable { mutableStateOf("") }
@@ -251,6 +279,7 @@ fun App(state: NewsState) {
     val back = {
         screen = when (screen) {
             Screen.Story -> storyFrom
+            Screen.Reader -> Screen.Story
             Screen.Server -> serverFrom
             Screen.Interests, Screen.Sources, Screen.Prompts -> Screen.Settings
             Screen.Prompt -> Screen.Prompts
@@ -264,6 +293,10 @@ fun App(state: NewsState) {
     LaunchedEffect(screen) {
         if (screen == Screen.Settings) state.loadSettings()
         if (screen in settingsPages && state.settings == null) screen = Screen.Settings
+    }
+    // Owns the article load, so it also fires when the reader is restored after the system killed the app.
+    LaunchedEffect(screen, readerId) {
+        if (screen == Screen.Reader && readerId != 0L) state.loadArticle(readerId)
     }
     LaunchedEffect(state.openReport) {
         if (!state.openReport) return@LaunchedEffect
@@ -300,8 +333,21 @@ fun App(state: NewsState) {
                 Screen.Story -> {
                     val story = news?.stories?.find { it.id == storyId } ?: state.results?.find { it.id == storyId }
                     if (story == null) LaunchedEffect(Unit) { screen = storyFrom }
-                    else StoryScreen(story, onBack = { screen = storyFrom })
+                    else StoryScreen(story, state.server, onBack = { screen = storyFrom }, onReader = { article ->
+                        readerId = article.id
+                        readerUrl = article.url  // kept so the browser button works even before the body loads
+                        screen = Screen.Reader
+                    })
                 }
+                Screen.Reader -> ReaderScreen(
+                    reader = state.reader,
+                    loading = state.readerLoading,
+                    error = state.readerError,
+                    server = state.server,
+                    url = readerUrl,
+                    onBack = { screen = Screen.Story },
+                    onRetry = { scope.launch { state.loadArticle(readerId) } },
+                )
                 Screen.Report -> ReportScreen(
                     report = news?.report,
                     listState = reportList,

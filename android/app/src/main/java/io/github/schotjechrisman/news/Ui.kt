@@ -2,14 +2,17 @@
 
 package io.github.schotjechrisman.news
 
+import android.graphics.BitmapFactory
 import android.os.Build
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -86,6 +89,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -96,8 +100,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -118,7 +124,9 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 @Composable
@@ -619,7 +627,7 @@ private fun Banner(message: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun StoryScreen(story: Story, onBack: () -> Unit) {
+fun StoryScreen(story: Story, server: String, onBack: () -> Unit, onReader: (Article) -> Unit) {
     val open = rememberOpener()
     Scaffold(
         topBar = { TopAppBar(title = {}, navigationIcon = { BackButton(onBack) }) },
@@ -635,6 +643,9 @@ fun StoryScreen(story: Story, onBack: () -> Unit) {
                     )
                     Text(story.headline, style = MaterialTheme.typography.headlineSmall)
                 }
+            }
+            story.hero?.let { hash ->
+                item { CachedImage(server, hash, Modifier.fillMaxWidth().padding(bottom = 4.dp).clip(MaterialTheme.shapes.large)) }
             }
             item { CoverageCard(story) }
             story.summary?.let { summary ->
@@ -666,7 +677,9 @@ fun StoryScreen(story: Story, onBack: () -> Unit) {
             item {
                 SectionLabel("Coverage · ${plural(story.articles.size, "article")}", Modifier.padding(start = 4.dp, top = 24.dp, bottom = 8.dp))
             }
-            itemsIndexed(story.articles) { i, article -> ArticleSegment(article, i, story.articles.size) { open(article.url) } }
+            itemsIndexed(story.articles) { i, article ->
+                ArticleSegment(article, i, story.articles.size, onReader = { onReader(article) }, onBrowser = { open(article.url) })
+            }
         }
     }
 }
@@ -752,7 +765,7 @@ private fun Sources(refs: List<Ref>, open: (String) -> Unit) {
 }
 
 @Composable
-private fun ArticleSegment(article: Article, index: Int, count: Int, onOpen: () -> Unit) {
+private fun ArticleSegment(article: Article, index: Int, count: Int, onReader: () -> Unit, onBrowser: () -> Unit) {
     val colors = leanColors()
     val dot = when (article.lean) {
         "left" -> colors[0]
@@ -760,7 +773,8 @@ private fun ArticleSegment(article: Article, index: Int, count: Int, onOpen: () 
         "right" -> colors[2]
         else -> MaterialTheme.colorScheme.outlineVariant
     }
-    Segment(index, count, onClick = onOpen) {
+    // The one place every source row routes: the in-app reader when the server stored the text, else the browser.
+    Segment(index, count, onClick = { if (article.reader) onReader() else onBrowser() }) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(Modifier.size(8.dp).background(dot, CircleShape))
@@ -772,6 +786,14 @@ private fun ArticleSegment(article: Article, index: Int, count: Int, onOpen: () 
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
+                if (article.reader) {
+                    Icon(
+                        painterResource(R.drawable.ic_notification),
+                        contentDescription = "Readable in the app",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
                 if (article.opinion) {
                     Surface(shape = CircleShape, color = MaterialTheme.colorScheme.tertiaryContainer, contentColor = MaterialTheme.colorScheme.onTertiaryContainer) {
                         Text("opinion", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(8.dp, 2.dp))
@@ -781,6 +803,102 @@ private fun ArticleSegment(article: Article, index: Int, count: Int, onOpen: () 
             Text(clock(article.published), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Text(article.title, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+// Decoded images kept in memory, ~1/8 of the heap, sized by their byte count; dropped when the app is low on memory.
+private val imageCache = object : android.util.LruCache<String, android.graphics.Bitmap>(
+    (Runtime.getRuntime().maxMemory() / 8L).toInt().coerceAtLeast(4 * 1024 * 1024),
+) {
+    override fun sizeOf(key: String, value: android.graphics.Bitmap) = value.byteCount
+}
+
+private fun decodeDownscaled(bytes: ByteArray, maxWidth: Int): android.graphics.Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    var sample = 1
+    while (bounds.outWidth > maxWidth * sample * 2) sample *= 2  // halve until the image is about maxWidth across
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+}
+
+/** A server-cached image by its content hash, fetched and downscaled off the main thread and kept in memory.
+ *  Never blank: a neutral box holds the space while it loads or if it can't be fetched. */
+@Composable
+fun CachedImage(server: String, hash: String, modifier: Modifier = Modifier) {
+    val bitmap by produceState<android.graphics.Bitmap?>(null, server, hash) {
+        value = imageCache.get(hash) ?: withContext(Dispatchers.IO) {
+            runCatching { decodeDownscaled(downloadBytes(server, "/api/image?h=$hash"), 1600) }.getOrNull()
+        }?.also { imageCache.put(hash, it) }
+    }
+    val image = bitmap
+    if (image != null) {
+        Image(image.asImageBitmap(), contentDescription = null, contentScale = ContentScale.FillWidth,
+            modifier = modifier.fillMaxWidth())
+    } else {
+        Box(modifier.fillMaxWidth().aspectRatio(16f / 9f).background(MaterialTheme.colorScheme.surfaceVariant))
+    }
+}
+
+/** An article's stored full text, in its original language, with the source always a tap away in the browser. */
+@Composable
+fun ReaderScreen(reader: Reader?, loading: Boolean, error: String?, server: String, url: String, onBack: () -> Unit, onRetry: () -> Unit) {
+    val open = rememberOpener()
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(reader?.outlet ?: "", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                navigationIcon = { BackButton(onBack) },
+                // Always present, even while the body loads or if it fails: the source is from the article we opened.
+                actions = { if (url.isNotBlank()) TextButton(onClick = { open(url) }) { Text("Browser") } },
+            )
+        },
+        contentWindowInsets = WindowInsets.safeDrawing,
+    ) { padding ->
+        when {
+            reader != null -> LazyColumn(
+                Modifier.fillMaxSize().padding(padding),
+                contentPadding = PaddingValues(16.dp, 0.dp, 16.dp, 24.dp),
+            ) {
+                reader.hero?.let { hash ->
+                    item { CachedImage(server, hash, Modifier.padding(bottom = 12.dp).clip(MaterialTheme.shapes.large)) }
+                }
+                item {
+                    Column(Modifier.padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        ) {
+                            Text(reader.lang.uppercase(Locale.ROOT), style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(10.dp, 3.dp))
+                        }
+                        Text(reader.title, style = MaterialTheme.typography.headlineSmall)
+                        Text("${reader.outlet} · ${clock(reader.published)}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                items(reader.blocks) { block ->
+                    when (block) {
+                        is ReaderBlock.Paragraph ->
+                            Text(block.text, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(vertical = 6.dp))
+                        is ReaderBlock.Image ->
+                            CachedImage(server, block.hash, Modifier.padding(vertical = 8.dp).clip(MaterialTheme.shapes.medium))
+                    }
+                }
+                item {
+                    OutlinedButton(onClick = { open(reader.url) }, modifier = Modifier.padding(top = 16.dp)) {
+                        Text("Read the original at ${reader.outlet}")
+                    }
+                }
+            }
+            error != null -> Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                Column(Modifier.padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(error, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Button(onClick = onRetry) { Text("Try again") }
+                }
+            }
+            else -> Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                if (loading) LinearProgressIndicator(Modifier.fillMaxWidth().padding(32.dp))
+            }
+        }
     }
 }
 
