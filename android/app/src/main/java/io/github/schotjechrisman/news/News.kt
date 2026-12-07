@@ -16,12 +16,36 @@ data class Update(val at: Instant, val text: String, val from: List<Ref>)
 data class Quote(val text: String, val outlet: String, val url: String, val translated: Boolean)
 
 data class Article(
+    val id: Long,
     val outlet: String,
     val title: String,
     val url: String,
     val published: Instant,
     val opinion: Boolean,
+    /** The server stored this article's full text: the app can open it in the reader instead of the browser. */
+    val reader: Boolean,
     val lean: String?,
+)
+
+/** One block of an article's stored full text, in reading order. */
+sealed interface ReaderBlock {
+    data class Paragraph(val text: String) : ReaderBlock
+
+    /** A server-cached image, addressed by the content hash in /api/image?h=. */
+    data class Image(val hash: String) : ReaderBlock
+}
+
+/** An article's stored full text for the in-app reader, in its original language, with its source URL. */
+data class Reader(
+    val id: Long,
+    val outlet: String,
+    val title: String,
+    val titleEn: String,
+    val url: String,
+    val published: Instant,
+    val lang: String,
+    val hero: String?,
+    val blocks: List<ReaderBlock>,
 )
 
 /** Independent sources per lean; sources without a rating aren't in it. */
@@ -35,6 +59,8 @@ data class Story(
     val summary: String?,
     /** Context the writer added from its own knowledge, not from the articles. */
     val background: String? = null,
+    /** The lead article's image, a content hash for /api/image?h=; null when no article in the story has one. */
+    val hero: String? = null,
     val tabs: List<String>,
     /** How many outlets cover it now. With lift, a notable story's place in a subject's list, it orders the lists of the
      *  tabs; the All list is in the server's order. */
@@ -107,6 +133,19 @@ fun download(server: String, path: String = "/api/stories", timeout: Int = 60_00
     }
 }
 
+/** Raw bytes from the server, for a cached image at /api/image?h=. */
+fun downloadBytes(server: String, path: String, timeout: Int = 30_000): ByteArray {
+    val connection = URL("${server.trimEnd('/')}$path").openConnection() as HttpURLConnection
+    connection.connectTimeout = minOf(15_000, timeout)
+    connection.readTimeout = timeout
+    try {
+        if (connection.responseCode != 200) throw IOException("the server answered ${connection.responseCode}")
+        return connection.inputStream.use { it.readBytes() }
+    } finally {
+        connection.disconnect()
+    }
+}
+
 /** Sends a JSON document and returns the server's answer. */
 fun upload(server: String, path: String, json: String, timeout: Int = 30_000): String {
     val connection = URL("${server.trimEnd('/')}$path").openConnection() as HttpURLConnection
@@ -144,6 +183,28 @@ fun parse(json: String): News {
 /** The stories /api/search found. */
 fun parseSearch(json: String): List<Story> = JSONObject(json).getJSONArray("stories").objects().map(::story)
 
+/** One article's stored reader content, from /api/article?id=. */
+fun parseArticle(json: String): Reader {
+    val a = JSONObject(json)
+    return Reader(
+        id = a.getLong("id"),
+        outlet = a.getString("outlet"),
+        title = a.getString("title"),
+        titleEn = a.getString("title_en"),
+        url = a.getString("url"),
+        published = time(a.getString("published")),
+        lang = a.getString("lang"),
+        hero = a.text("hero"),
+        blocks = a.getJSONArray("blocks").objects().mapNotNull {
+            when (it.getString("t")) {
+                "para" -> ReaderBlock.Paragraph(it.getString("x"))
+                "img" -> ReaderBlock.Image(it.getString("x"))
+                else -> null
+            }
+        },
+    )
+}
+
 private fun story(s: JSONObject): Story {
     val lean = s.getJSONObject("lean")
     return Story(
@@ -151,6 +212,7 @@ private fun story(s: JSONObject): Story {
         headline = s.getString("headline"),
         summary = s.text("summary"),
         background = s.text("background"),
+        hero = s.text("hero"),
         tabs = s.getJSONArray("tabs").strings(),
         coverage = s.optDouble("coverage", 0.0),
         lift = s.optJSONObject("lift")?.let { lift -> lift.keys().asSequence().associateWith { lift.getDouble(it) } }.orEmpty(),
@@ -166,11 +228,13 @@ private fun story(s: JSONObject): Story {
         },
         articles = s.getJSONArray("articles").objects().map {
             Article(
+                id = it.getLong("id"),
                 outlet = it.getString("outlet"),
                 title = it.getString("title"),
                 url = it.getString("url"),
                 published = time(it.getString("published")),
                 opinion = it.getBoolean("opinion"),
+                reader = it.optBoolean("reader", false),
                 lean = it.text("lean"),
             )
         },

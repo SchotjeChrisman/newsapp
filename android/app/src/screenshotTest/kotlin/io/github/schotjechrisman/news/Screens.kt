@@ -25,6 +25,7 @@ private val iran = Story(
     summary = "In his address to the UN General Assembly, President Trump said he was deciding whether to strike a deal " +
         "with Iran or \"annihilate the Islamic Republic.\" Most of Iran's delegation walked out during his speech. " +
         "Iran's Armed Forces dismissed his comments as \"propaganda.\"",
+    hero = "a".repeat(64),
     tabs = listOf("Global"),
     coverage = 20.0,
     lift = emptyMap(),
@@ -38,10 +39,10 @@ private val iran = Story(
     ),
     quotes = listOf(Quote("This speech made a deal less likely, not more", "de Volkskrant", "https://x", translated = true)),
     articles = listOf(
-        Article("Reuters", "Trump tells UN he may 'annihilate' Iran or strike a deal", "https://x", hoursAgo(5), false, "center"),
-        Article("De Telegraaf", "Trump dreigt Iran te vernietigen in VN-toespraak", "https://x", hoursAgo(4), false, "right"),
-        Article("de Volkskrant", "Opinion: This speech made a deal less likely", "https://x", hoursAgo(3), true, "left"),
-        Article("Omroep Gelderland", "Reacties op VN-toespraak", "https://x", hoursAgo(2), false, null),
+        Article(1, "Reuters", "Trump tells UN he may 'annihilate' Iran or strike a deal", "https://x", hoursAgo(5), false, reader = true, lean = "center"),
+        Article(2, "De Telegraaf", "Trump dreigt Iran te vernietigen in VN-toespraak", "https://x", hoursAgo(4), false, reader = false, lean = "right"),
+        Article(3, "de Volkskrant", "Opinion: This speech made a deal less likely", "https://x", hoursAgo(3), true, reader = true, lean = "left"),
+        Article(4, "Omroep Gelderland", "Reacties op VN-toespraak", "https://x", hoursAgo(2), false, reader = false, lean = null),
     ),
 )
 
@@ -135,7 +136,33 @@ fun StoriesOfflinePreview() {
 @Preview(name = "dark", widthDp = 400, heightDp = 1500, uiMode = UI_MODE_NIGHT_YES)
 @Composable
 fun StoryPreview() {
-    NewsTheme { StoryScreen(iran, onBack = {}) }
+    NewsTheme { StoryScreen(iran, server = "http://newsbox:8080", onBack = {}, onReader = {}) }
+}
+
+private val readerSample = Reader(
+    id = 1,
+    outlet = "de Volkskrant",
+    title = "Deze VN-toespraak maakte een akkoord juist minder waarschijnlijk",
+    titleEn = "This UN speech made a deal less likely, not more",
+    url = "https://x",
+    published = hoursAgo(3),
+    lang = "nl",
+    hero = "b".repeat(64),
+    blocks = listOf(
+        ReaderBlock.Paragraph("President Trump sprak de Algemene Vergadering van de VN toe en zei dat hij nog moest " +
+            "beslissen of hij een akkoord met Iran sluit of \"de Islamitische Republiek vernietigt\"."),
+        ReaderBlock.Image("c".repeat(64)),
+        ReaderBlock.Paragraph("Een groot deel van de Iraanse delegatie verliet de zaal tijdens zijn toespraak. De " +
+            "Iraanse strijdkrachten noemden zijn uitspraken later \"propaganda\"."),
+    ),
+)
+
+@PreviewTest
+@Preview(name = "light", widthDp = 400, heightDp = 900)
+@Preview(name = "dark", widthDp = 400, heightDp = 900, uiMode = UI_MODE_NIGHT_YES)
+@Composable
+fun ReaderPreview() {
+    NewsTheme { ReaderScreen(readerSample, loading = false, error = null, server = "http://newsbox:8080", url = "https://x", onBack = {}, onRetry = {}) }
 }
 
 @PreviewTest
