@@ -97,7 +97,7 @@ private val news = News(
 @Composable
 fun StoriesPreview() {
     NewsTheme {
-        StoriesScreen(news, loading = false, error = null, tab = "All", listState = { LazyListState() }, barState = TopAppBarState(-Float.MAX_VALUE, 0f, 0f),
+        StoriesScreen(news, server = "http://newsbox:8080", loading = false, error = null, tab = "All", listState = { LazyListState() }, barState = TopAppBarState(-Float.MAX_VALUE, 0f, 0f),
             onTab = {}, onRefresh = {}, onOpen = {}, onFeeds = {}, onSettings = {}, onServer = {},
             bottomBar = { NavBar(Screen.Stories) {} })
     }
@@ -111,7 +111,7 @@ fun StoriesLandscapePreview() {
         Row(Modifier.fillMaxSize()) {
             NavRail(Screen.Stories) {}
             Box(Modifier.weight(1f)) {
-                StoriesScreen(news, loading = false, error = null, tab = "All", listState = { LazyListState() },
+                StoriesScreen(news, server = "http://newsbox:8080", loading = false, error = null, tab = "All", listState = { LazyListState() },
                     barState = TopAppBarState(-Float.MAX_VALUE, 0f, 0f), onTab = {}, onRefresh = {}, onOpen = {},
                     onFeeds = {}, onSettings = {}, onServer = {}, bottomBar = {})
             }
@@ -125,7 +125,7 @@ fun StoriesLandscapePreview() {
 @Composable
 fun StoriesOfflinePreview() {
     NewsTheme {
-        StoriesScreen(news, loading = false, error = "Can't find http://newsbox:8080. Is Tailscale on?", tab = "Zwolle",
+        StoriesScreen(news, server = "http://newsbox:8080", loading = false, error = "Can't find http://newsbox:8080. Is Tailscale on?", tab = "Zwolle",
             listState = { LazyListState() }, barState = TopAppBarState(-Float.MAX_VALUE, 0f, 0f), onTab = {}, onRefresh = {}, onOpen = {}, onFeeds = {}, onSettings = {}, onServer = {},
             bottomBar = { NavBar(Screen.Stories) {} })
     }
@@ -170,7 +170,10 @@ fun ReaderPreview() {
 @Preview(name = "dark", widthDp = 400, heightDp = 860, uiMode = UI_MODE_NIGHT_YES)
 @Composable
 fun ReportPreview() {
-    NewsTheme { ReportScreen(report, LazyListState(), TopAppBarState(-Float.MAX_VALUE, 0f, 0f), onOpen = {}, bottomBar = { NavBar(Screen.Report) {} }) }
+    NewsTheme {
+        ReportScreen(report, server = "http://newsbox:8080", heroOf = { id -> stories.find { it.id == id }?.hero },
+            listState = LazyListState(), barState = TopAppBarState(-Float.MAX_VALUE, 0f, 0f), onOpen = {}, bottomBar = { NavBar(Screen.Report) {} })
+    }
 }
 
 @PreviewTest
