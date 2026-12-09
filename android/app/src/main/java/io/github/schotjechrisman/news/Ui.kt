@@ -357,7 +357,7 @@ fun StoriesScreen(
                                             SectionHeader(section, onSeeAll = { scope.launch { pager.animateScrollToPage(tabs.indexOf(section)) } })
                                             FeaturedRow(server, secStories[0]) { onOpen(secStories[0]) }
                                             secStories.drop(1).forEach { s ->
-                                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                                                 HeadlineRow(s) { onOpen(s) }
                                             }
                                         }
@@ -675,7 +675,7 @@ fun ReportScreen(
                             if (i == 0) {
                                 ReportFeatured(server, heroOf(s.id), s) { onOpen(s.id) }
                             } else {
-                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                                 ReportHeadline(s) { onOpen(s.id) }
                             }
                         }
@@ -825,7 +825,7 @@ fun StoryScreen(story: Story, server: String, onBack: () -> Unit, onReader: (Art
                     Byline(story)
                 }
             }
-            item { HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(vertical = 16.dp)) }
+            item { HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), modifier = Modifier.padding(vertical = 16.dp)) }
             // The story reads as an article first: summary, a pull-quote, then the writer's background.
             story.summary?.let { summary ->
                 item { Text(summary, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(horizontal = 4.dp)) }
