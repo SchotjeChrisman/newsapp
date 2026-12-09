@@ -28,6 +28,8 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
@@ -56,6 +58,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -110,8 +113,6 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -124,6 +125,7 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlin.math.ceil
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -284,6 +286,7 @@ private fun TitleBar(title: String, scroll: TopAppBarScrollBehavior, actions: @C
 @Composable
 fun StoriesScreen(
     news: News?,
+    server: String,
     loading: Boolean,
     error: String?,
     tab: String,
@@ -328,30 +331,62 @@ fun StoriesScreen(
                 TabChips(tabs, tabs.getOrElse(pager.targetPage) { "All" }) { scope.launch { pager.animateScrollToPage(tabs.indexOf(it)) } }
                 HorizontalPager(pager, Modifier.weight(1f)) { page ->
                     val t = tabs[page]
-                    // The All list comes in the server's order, which lifts every subject's notable stories; a tab's own
-                    // list lifts only its own, the same way.
-                    val shown = remember(news, t) {
-                        val top = news.stories.maxOfOrNull { it.coverage }?.takeIf { it > 0 } ?: 1.0
-                        if (t == "All") news.stories
-                        else news.stories.filter { t in it.tabs }
-                            .sortedWith(compareByDescending<Story> { maxOf(it.coverage / top, it.lift[t] ?: 0.0) }.thenByDescending { it.coverage })
-                    }
+                    // The busiest story's coverage normalises every section's lift (see sectionOrder).
+                    val top = news.stories.maxOfOrNull { it.coverage }?.takeIf { it > 0 } ?: 1.0
                     // The title is closer to the list than pull-to-refresh: a pull first opens the title, then refreshes.
                     LazyColumn(
                         state = listState(t),
-                        contentPadding = PaddingValues(bottom = 16.dp),
+                        contentPadding = PaddingValues(bottom = 24.dp),
                         modifier = Modifier.fillMaxSize().nestedScroll(scroll.nestedScrollConnection),
                     ) {
                         if (error != null) item { Banner(error, Modifier.padding(16.dp, 4.dp)) }
-                        items(shown, key = { it.id }) { story ->
-                            StoryCard(story, Modifier.padding(16.dp, 5.dp)) { onOpen(story) }
+                        if (t == "All") {
+                            // The hero is the busiest story overall — the All list is already in that order. It is left out
+                            // of the sections below so it never shows twice.
+                            val hero = news.stories.firstOrNull()
+                            hero?.let { h ->
+                                item("hero") { HeroCard(server, h, "TOP STORY", Modifier.padding(16.dp, 4.dp, 16.dp, 0.dp)) { onOpen(h) } }
+                            }
+                            // A section per place and topic: its own stories, lifted, the first featured and the rest as headlines.
+                            news.tabs.forEach { section ->
+                                val secStories = news.stories.filter { section in it.tabs && it.id != hero?.id }
+                                    .sortedWith(sectionOrder(section, top)).take(4)
+                                if (secStories.isNotEmpty()) {
+                                    item("sec-$section") {
+                                        Column(Modifier.padding(16.dp, 24.dp, 16.dp, 0.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                                            SectionHeader(section, onSeeAll = { scope.launch { pager.animateScrollToPage(tabs.indexOf(section)) } })
+                                            FeaturedRow(server, secStories[0]) { onOpen(secStories[0]) }
+                                            secStories.drop(1).forEach { s ->
+                                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                                HeadlineRow(s) { onOpen(s) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            val shown = news.stories.filter { t in it.tabs }.sortedWith(sectionOrder(t, top))
+                            itemsIndexed(shown, key = { _, s -> s.id }) { i, s ->
+                                if (i == 0) HeroCard(server, s, null, Modifier.padding(16.dp, 4.dp, 16.dp, 0.dp)) { onOpen(s) }
+                                else FeaturedRow(server, s, Modifier.padding(16.dp, 18.dp, 16.dp, 0.dp)) { onOpen(s) }
+                            }
+                            if (shown.isEmpty()) {
+                                item {
+                                    Text(
+                                        "No stories here in the last two days.",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(20.dp, 16.dp),
+                                    )
+                                }
+                            }
                         }
                         item {
                             Text(
-                                if (shown.isEmpty()) "No stories here in the last two days." else "Updated ${clock(news.built)}",
+                                "Updated ${clock(news.built)}",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(20.dp, 16.dp),
+                                modifier = Modifier.padding(20.dp, 24.dp, 20.dp, 0.dp),
                             )
                         }
                     }
@@ -408,6 +443,81 @@ fun StoryCard(story: Story, modifier: Modifier = Modifier, onOpen: () -> Unit) {
                     Text(plural(story.updates.size, "update"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
+        }
+    }
+}
+
+/** A story's places/topics and age, as a colored eyebrow above a card. */
+private fun kicker(story: Story): String =
+    (story.tabs.take(2) + ago(story.updated)).joinToString(" · ").uppercase(Locale.ENGLISH)
+
+/** Orders a tab's stories the way the server lifts notable ones: a story's own lift in this tab, or its share of the
+ *  busiest story's coverage, whichever is larger; coverage breaks ties. */
+private fun sectionOrder(tab: String, top: Double): Comparator<Story> =
+    compareByDescending<Story> { maxOf(it.coverage / top, it.lift[tab] ?: 0.0) }.thenByDescending { it.coverage }
+
+/** Sources, lean bar and update count, the line under every headline. */
+@Composable
+private fun StoryMeta(story: Story, modifier: Modifier = Modifier) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(plural(story.sources, "source"), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (story.lean.rated > 0) CoverageBar(story.lean, Modifier.width(96.dp))
+        if (story.updates.isNotEmpty()) {
+            Text(plural(story.updates.size, "update"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+        }
+    }
+}
+
+/** The lead story: a big image, headline and summary. The eyebrow marks it as the day's top story on the All page. */
+@Composable
+fun HeroCard(server: String, story: Story, eyebrow: String?, modifier: Modifier = Modifier, onOpen: () -> Unit) {
+    Column(modifier.fillMaxWidth().clickable(onClick = onOpen), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+        eyebrow?.let {
+            Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.tertiary, letterSpacing = 0.1.sp)
+        }
+        Thumb(server, story.hero, Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(MaterialTheme.shapes.large))
+        Text(kicker(story), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+        Text(story.headline, style = MaterialTheme.typography.headlineSmall)
+        story.summary?.let {
+            Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        StoryMeta(story, Modifier.padding(top = 2.dp))
+    }
+}
+
+/** A section's featured story: a thumbnail beside the headline, or headline-only when the story has no image. */
+@Composable
+fun FeaturedRow(server: String, story: Story, modifier: Modifier = Modifier, onOpen: () -> Unit) {
+    Row(modifier.fillMaxWidth().clickable(onClick = onOpen), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        story.hero?.let { Thumb(server, it, Modifier.size(116.dp, 92.dp).clip(MaterialTheme.shapes.medium)) }
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(kicker(story), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+            Text(story.headline, style = MaterialTheme.typography.titleMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            StoryMeta(story)
+        }
+    }
+}
+
+/** A follow-on story in a section: headline and a quiet meta line, no image. */
+@Composable
+fun HeadlineRow(story: Story, modifier: Modifier = Modifier, onOpen: () -> Unit) {
+    Column(modifier.fillMaxWidth().clickable(onClick = onOpen), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(story.headline, style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text(
+            (story.tabs.take(1) + ago(story.updated) + plural(story.sources, "source")).joinToString(" · "),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/** A section's title with an optional "See all" that opens the section's own tab. */
+@Composable
+fun SectionHeader(title: String, onSeeAll: (() -> Unit)?, modifier: Modifier = Modifier) {
+    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+        Text(title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+        if (onSeeAll != null) {
+            Text("See all", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, modifier = Modifier.clickable(onClick = onSeeAll))
         }
     }
 }
@@ -523,6 +633,8 @@ fun SearchScreen(
 @Composable
 fun ReportScreen(
     report: Report?,
+    server: String,
+    heroOf: (Long) -> String?,
     listState: LazyListState,
     barState: TopAppBarState,
     onOpen: (Long) -> Unit,
@@ -543,7 +655,7 @@ fun ReportScreen(
             )
             return@Scaffold
         }
-        LazyColumn(Modifier.fillMaxSize().padding(padding), state = listState, contentPadding = PaddingValues(16.dp, 0.dp, 16.dp, 16.dp)) {
+        LazyColumn(Modifier.fillMaxSize().padding(padding), state = listState, contentPadding = PaddingValues(16.dp, 0.dp, 16.dp, 24.dp)) {
             item {
                 Text(
                     longDay.format(report.day),
@@ -554,15 +666,45 @@ fun ReportScreen(
             }
             report.market?.let { item { MarketCard(it) } }
             report.sections.forEach { section ->
-                item(key = section.title) { SectionLabel(section.title, Modifier.padding(start = 4.dp, top = 20.dp, bottom = 8.dp)) }
-                itemsIndexed(section.stories, key = { _, s -> s.id }) { i, story ->
-                    Segment(i, section.stories.size, onClick = { onOpen(story.id) }) {
-                        Text(story.headline, style = MaterialTheme.typography.titleMedium)
-                        Text(story.gist, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                // A section per place and topic: its lead story featured — with the live hero when it's still in the feed —
+                // and the rest as headlines.
+                item(key = section.title) {
+                    Column(Modifier.padding(top = 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        SectionHeader(section.title, onSeeAll = null)
+                        section.stories.forEachIndexed { i, s ->
+                            if (i == 0) {
+                                ReportFeatured(server, heroOf(s.id), s) { onOpen(s.id) }
+                            } else {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                ReportHeadline(s) { onOpen(s.id) }
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+/** A report section's lead: a thumbnail (when the story is still live) beside its headline and gist. */
+@Composable
+private fun ReportFeatured(server: String, hero: String?, story: ReportStory, onOpen: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(onClick = onOpen), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        hero?.let { Thumb(server, it, Modifier.size(116.dp, 92.dp).clip(MaterialTheme.shapes.medium)) }
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(story.headline, style = MaterialTheme.typography.titleMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            Text(story.gist, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            Text(plural(story.sources, "source"), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+        }
+    }
+}
+
+/** A follow-on report story: headline and gist, no image. */
+@Composable
+private fun ReportHeadline(story: ReportStory, onOpen: () -> Unit) {
+    Column(Modifier.fillMaxWidth().clickable(onClick = onOpen), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(story.headline, style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text(story.gist, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -626,6 +768,40 @@ private fun Banner(message: String, modifier: Modifier = Modifier) {
     }
 }
 
+/** A rough read time from the English text, or null when there's barely anything to read. */
+private fun readingMinutes(story: Story): Int? {
+    val words = listOfNotNull(story.summary, story.background).sumOf { it.split(Regex("\\s+")).count { w -> w.isNotBlank() } }
+    return if (words < 40) null else ceil(words / 200.0).toInt().coerceAtLeast(1)
+}
+
+/** The source count as an avatar, with how many sources and the read time: the line that makes it read as an article. */
+@Composable
+private fun Byline(story: Story) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.secondaryContainer,
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            modifier = Modifier.size(36.dp),
+        ) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("${story.sources}", style = MaterialTheme.typography.labelLarge)
+            }
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                if (story.sources == 1) "From one source" else "Compiled from ${story.sources} sources",
+                style = MaterialTheme.typography.labelLarge,
+            )
+            Text(
+                listOfNotNull("updated ${clock(story.updated)}", readingMinutes(story)?.let { "$it min read" }).joinToString(" · "),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
 @Composable
 fun StoryScreen(story: Story, server: String, onBack: () -> Unit, onReader: (Article) -> Unit) {
     val open = rememberOpener()
@@ -634,32 +810,34 @@ fun StoryScreen(story: Story, server: String, onBack: () -> Unit, onReader: (Art
         contentWindowInsets = WindowInsets.safeDrawing,
     ) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(16.dp, 0.dp, 16.dp, 24.dp)) {
+            story.hero?.let { hash ->
+                item { CachedImage(server, hash, Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(MaterialTheme.shapes.large), crop = true) }
+            }
             item {
-                Column(Modifier.padding(start = 4.dp, end = 4.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.padding(start = 4.dp, end = 4.dp, top = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        (story.tabs + "updated ${clock(story.updated)}").joinToString(" · "),
-                        style = MaterialTheme.typography.labelLarge,
+                        story.tabs.joinToString(" · ").uppercase(Locale.ENGLISH),
+                        style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary,
+                        letterSpacing = 0.1.sp,
                     )
                     Text(story.headline, style = MaterialTheme.typography.headlineSmall)
+                    Byline(story)
                 }
             }
-            story.hero?.let { hash ->
-                item { CachedImage(server, hash, Modifier.fillMaxWidth().padding(bottom = 4.dp).clip(MaterialTheme.shapes.large)) }
-            }
-            item { CoverageCard(story) }
+            item { HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, modifier = Modifier.padding(vertical = 16.dp)) }
+            // The story reads as an article first: summary, a pull-quote, then the writer's background.
             story.summary?.let { summary ->
-                item {
-                    Column(Modifier.padding(4.dp, 20.dp, 4.dp, 0.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text(summary, style = MaterialTheme.typography.bodyLarge)
-                        Sources(story.summaryFrom, open)
-                    }
-                }
+                item { Text(summary, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(horizontal = 4.dp)) }
             }
+            story.quotes.firstOrNull()?.let { quote -> item { PullQuote(quote) { open(quote.url) } } }
             story.background?.let { background ->
-                item { SectionLabel("Background", Modifier.padding(start = 4.dp, top = 24.dp, bottom = 8.dp)) }
-                item { Text(background, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(horizontal = 4.dp)) }
+                item { Text(background, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(4.dp, 16.dp, 4.dp, 0.dp)) }
             }
+            item { Column(Modifier.padding(4.dp, 20.dp, 4.dp, 0.dp)) { Sources(story.summaryFrom, open) } }
+            // Below the article: the aggregator view — how sources lean, live updates, and the full coverage list.
+            item { SectionLabel("How the coverage leans", Modifier.padding(start = 4.dp, top = 24.dp, bottom = 8.dp)) }
+            item { CoverageCard(story) }
             if (story.updates.isNotEmpty()) {
                 item { SectionLabel("Updates", Modifier.padding(start = 4.dp, top = 24.dp, bottom = 8.dp)) }
                 itemsIndexed(story.updates) { i, update ->
@@ -670,9 +848,10 @@ fun StoryScreen(story: Story, server: String, onBack: () -> Unit, onReader: (Art
                     }
                 }
             }
-            if (story.quotes.isNotEmpty()) {
+            // The first quote is the pull-quote above; any others are kept here as opinion.
+            story.quotes.drop(1).takeIf { it.isNotEmpty() }?.let { more ->
                 item { SectionLabel("Opinion", Modifier.padding(start = 4.dp, top = 24.dp, bottom = 8.dp)) }
-                items(story.quotes) { quote -> QuoteCard(quote) { open(quote.url) } }
+                items(more) { quote -> PullQuote(quote) { open(quote.url) } }
             }
             item {
                 SectionLabel("Coverage · ${plural(story.articles.size, "article")}", Modifier.padding(start = 4.dp, top = 24.dp, bottom = 8.dp))
@@ -723,26 +902,21 @@ private fun Legend(color: Color, text: String) {
     }
 }
 
+/** A quote set off by an accent bar: plain, not a card, so it reads as part of the article. */
 @Composable
-private fun QuoteCard(quote: Quote, onSource: () -> Unit) {
-    Card(
-        shape = MaterialTheme.shapes.large,
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.secondaryContainer,
-            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-        ),
-        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+private fun PullQuote(quote: Quote, onSource: () -> Unit) {
+    Row(
+        Modifier.padding(4.dp, 18.dp, 4.dp, 4.dp).height(IntrinsicSize.Min),
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Column(Modifier.padding(18.dp, 14.dp, 8.dp, 4.dp)) {
-            Text(
-                "“${quote.text}”",
-                style = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Serif, fontStyle = FontStyle.Italic),
-                modifier = Modifier.padding(end = 10.dp),
-            )
+        Box(Modifier.width(3.dp).fillMaxHeight().clip(CircleShape).background(MaterialTheme.colorScheme.primary))
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("“${quote.text}”", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     quote.outlet + if (quote.translated) ", translated" else "",
                     style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f),
                 )
                 TextButton(onClick = onSource) { Text("Source") }
@@ -824,7 +998,7 @@ private fun decodeDownscaled(bytes: ByteArray, maxWidth: Int): android.graphics.
 /** A server-cached image by its content hash, fetched and downscaled off the main thread and kept in memory.
  *  Never blank: a neutral box holds the space while it loads or if it can't be fetched. */
 @Composable
-fun CachedImage(server: String, hash: String, modifier: Modifier = Modifier) {
+fun CachedImage(server: String, hash: String, modifier: Modifier = Modifier, crop: Boolean = false) {
     val bitmap by produceState<android.graphics.Bitmap?>(null, server, hash) {
         value = imageCache.get(hash) ?: withContext(Dispatchers.IO) {
             runCatching { decodeDownscaled(downloadBytes(server, "/api/image?h=$hash"), 1600) }.getOrNull()
@@ -832,11 +1006,24 @@ fun CachedImage(server: String, hash: String, modifier: Modifier = Modifier) {
     }
     val image = bitmap
     if (image != null) {
-        Image(image.asImageBitmap(), contentDescription = null, contentScale = ContentScale.FillWidth,
-            modifier = modifier.fillMaxWidth())
+        // crop fills the caller's bounds (a fixed-size thumbnail or a fixed-ratio hero); otherwise the image keeps its
+        // own shape across the full width.
+        Image(
+            image.asImageBitmap(),
+            contentDescription = null,
+            contentScale = if (crop) ContentScale.Crop else ContentScale.FillWidth,
+            modifier = if (crop) modifier else modifier.fillMaxWidth(),
+        )
     } else {
-        Box(modifier.fillMaxWidth().aspectRatio(16f / 9f).background(MaterialTheme.colorScheme.surfaceVariant))
+        Box((if (crop) modifier else modifier.fillMaxWidth().aspectRatio(16f / 9f)).background(MaterialTheme.colorScheme.surfaceVariant))
     }
+}
+
+/** A fixed-size, cropped, rounded thumbnail; a neutral box when the story has no image, so a row is never blank. */
+@Composable
+fun Thumb(server: String, hash: String?, modifier: Modifier) {
+    if (hash != null) CachedImage(server, hash, modifier, crop = true)
+    else Box(modifier.background(MaterialTheme.colorScheme.surfaceVariant))
 }
 
 /** An article's stored full text, in its original language, with the source always a tap away in the browser. */

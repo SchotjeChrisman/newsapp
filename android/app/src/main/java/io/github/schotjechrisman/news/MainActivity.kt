@@ -317,6 +317,7 @@ fun App(state: NewsState) {
             when (screen) {
                 Screen.Stories -> StoriesScreen(
                     news = news,
+                    server = state.server,
                     loading = state.loading,
                     error = state.error,
                     tab = shownTab,
@@ -350,6 +351,8 @@ fun App(state: NewsState) {
                 )
                 Screen.Report -> ReportScreen(
                     report = news?.report,
+                    server = state.server,
+                    heroOf = { id -> news?.stories?.find { it.id == id }?.hero },
                     listState = reportList,
                     barState = reportBar,
                     onOpen = { storyId = it; storyFrom = Screen.Report; screen = Screen.Story },
