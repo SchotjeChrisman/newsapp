@@ -2,6 +2,7 @@
 has Mistral write them up, and serves a check page."""
 
 import asyncio
+import ctypes
 import email.utils
 import fnmatch
 import gzip
@@ -731,9 +732,19 @@ def embed(texts):
     global _model
     if _model is None:
         from fastembed import TextEmbedding
-        _model = TextEmbedding(MODEL, cache_dir=os.environ.get("NEWS_MODELS"))
+        # ONNX's memory arena keeps the buffers of its biggest batch for good: about 1 GB for a 256-text batch.
+        _model = TextEmbedding(MODEL, cache_dir=os.environ.get("NEWS_MODELS"), enable_cpu_mem_arena=False)
     v = np.array(list(_model.embed(texts)), np.float32)
     return v / np.linalg.norm(v, axis=1, keepdims=True)
+
+
+def release_memory():
+    """Give the memory a cycle freed back to the OS, since the process then sleeps until the next one."""
+    global _model
+    _model = None  # about 600 MB; only grouping uses it, every 3 hours, and it reloads in seconds
+    # glibc keeps freed memory for reuse; the fetch threads and the model leave hundreds of MB of it behind.
+    # shortcut: glibc only (the python:3.13-slim image); guard it if the server ever runs on another libc.
+    ctypes.CDLL("libc.so.6").malloc_trim(0)
 
 
 def group(db):
@@ -2247,6 +2258,7 @@ def run():
                 morning(db)
         except Exception:
             traceback.print_exc()
+        release_memory()
         time.sleep(COLLECT_EVERY - time.time() % COLLECT_EVERY)  # on the hour and half hour
 
 
