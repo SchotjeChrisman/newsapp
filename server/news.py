@@ -739,7 +739,7 @@ def embed(texts):
 
 
 def release_memory():
-    """Give the memory a cycle freed back to the OS, since the process then sleeps until the next one."""
+    """Drop the embedding model and give freed memory back to the OS, for the long stretches that don't embed."""
     global _model
     _model = None  # about 600 MB; only grouping uses it, every 3 hours, and it reloads in seconds
     # glibc keeps freed memory for reuse; the fetch threads and the model leave hundreds of MB of it behind.
@@ -767,6 +767,7 @@ def group(db):
         vecs = embed([f"{title}. {summary[:300]}" for _, title, summary in batch])
         db.executemany("UPDATE articles SET vec = ? WHERE id = ?", [(v.tobytes(), r[0]) for r, v in zip(batch, vecs)])
         db.commit()
+    release_memory()  # the writer runs next, often for an hour, and nothing needs the model until the next grouping
 
     new = db.execute("SELECT id, published, vec FROM articles WHERE story IS NULL AND vec IS NOT NULL ORDER BY published").fetchall()
     if not new:
